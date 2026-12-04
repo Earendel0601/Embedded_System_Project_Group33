@@ -1,0 +1,21 @@
+MLP V2 RESULTS
+Selected configuration: {'strategy': 'oversample', 'hidden': (8, 4), 'macro_f1': 0.7656062325000383, 'accuracy': 0.7683823529411765}
+Test accuracy: 0.7941
+Test macro F1: 0.7946
+
+              precision    recall  f1-score   support
+
+      Normal      0.849     0.899     0.873       493
+     Warning      0.724     0.794     0.758       472
+      Danger      0.696     0.789     0.740       474
+    Critical      0.979     0.688     0.808       465
+
+    accuracy                          0.794      1904
+   macro avg      0.812     0.793     0.795      1904
+weighted avg      0.812     0.794     0.795      1904
+
+Confusion matrix:
+[[443  50   0   0]
+ [ 79 375  18   0]
+ [  0  93 374   7]
+ [  0   0 145 320]]
