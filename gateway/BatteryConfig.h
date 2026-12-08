@@ -12,6 +12,7 @@ constexpr float fullPackVoltage = fullCellVoltage * seriesCells;
 constexpr float emptyEstimateCellVoltage = 3.30f;  // Approximate usable-empty reference under load.
 constexpr float emptyEstimatePackVoltage = emptyEstimateCellVoltage * seriesCells;
 constexpr float runtimeMinCurrentA = 0.10f;
+constexpr float runtimeReferenceCurrentA = 1.0f;  // Reference load when discharge cannot be measured reliably.
 constexpr float runtimeAverageMs = 60000.0f;
 constexpr float fullVoltageToleranceBelow = 0.30f;  // Plausibility check for manual FULL.
 constexpr float fullVoltageToleranceAbove = 0.15f;
@@ -39,4 +40,6 @@ static_assert(emptyEstimateCellVoltage > 0.0f && emptyEstimateCellVoltage < full
               "Set an empty estimate voltage below the full cell voltage");
 static_assert(chargeEfficiency > 0.0f && chargeEfficiency <= 1.0f,
               "Charge efficiency must be greater than 0 and at most 1");
+static_assert(runtimeReferenceCurrentA > runtimeMinCurrentA,
+              "Set a reference load above the minimum measurable discharge current");
 }

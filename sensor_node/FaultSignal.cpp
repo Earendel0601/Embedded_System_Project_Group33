@@ -7,13 +7,7 @@ uint32_t detectedAt[limitBits] = {};
 uint16_t pendingFlags = 0;
 uint16_t activeFlags = FaultSignal::Startup;
 uint16_t latchedFlags = 0;
-
-bool abnormal(float value, Config::Range limits) {
-  const bool low = isfinite(limits.min);
-  const bool high = isfinite(limits.max);
-  return (low || high) && (!isfinite(value) ||
-      (low && value < limits.min) || (high && value > limits.max));
-}
+bool testRequested = false;
 }
 
 void FaultSignal::begin() {
@@ -24,24 +18,26 @@ void FaultSignal::begin() {
 bool FaultSignal::poll(const Readings& data, uint32_t now) {
   if (now - startedAt < Config::startupGraceMs) return false;
   uint16_t raw = 0;
-  if (isfinite(Config::minBatteryV)) {
-    if (!isfinite(data.batteryV)) raw |= InvalidVoltage;
-    else if (data.batteryV < Config::minBatteryV) raw |= LowVoltage;
-  }
-  if (isfinite(Config::maxDischargeA)) {
-    if (!isfinite(data.currentA)) raw |= InvalidCurrent;
-    else if (data.currentA > Config::maxDischargeA) raw |= OverCurrent;
-  }
-  if (abnormal(data.insideC, Config::insideLimits)) raw |= InsideTemperature;
-  const auto batterySlot = static_cast<uint8_t>(Probe::Battery);
-  const bool batteryProbeMissing = !isfinite(data.probeC[batterySlot]);
-  if (batteryProbeMissing) raw |= BatteryProbeMissing;
-  for (uint8_t i = 0; i < kProbeCount; ++i) {
-    if (i == batterySlot && batteryProbeMissing) continue;
-    if (abnormal(data.probeC[i], Config::probeLimits[i])) raw |= ProbeTemperatureBase << i;
-  }
-
   uint16_t confirmed = 0;
+  if (Config::faultEnabled) {
+    if (isfinite(Config::minBatteryV)) {
+      const bool validVoltageInput = data.voltagePinMv >= 150.0f && data.voltagePinMv <= 1750.0f;
+      if (!isfinite(data.batteryV) || !validVoltageInput) raw |= InvalidVoltage;
+      else if (data.batteryV < Config::minBatteryV) raw |= LowVoltage;
+    }
+    if (isfinite(Config::maxDischargeA)) {
+      if (!isfinite(data.currentA)) raw |= InvalidCurrent;
+      else if (data.currentA > Config::maxDischargeA) raw |= OverCurrent;
+    }
+    constexpr auto hotSlot = static_cast<uint8_t>(Probe::PeltierHot);
+    if (data.probeC[hotSlot] > Config::probeLimits[hotSlot].max) {
+      confirmed |= ProbeTemperatureBase << hotSlot;
+    }
+    if (testRequested) {
+      confirmed |= Test;
+      testRequested = false;
+    }
+  }
   for (uint8_t i = 0; i < limitBits; ++i) {
     const uint16_t bit = 1u << i;
     if (!(raw & bit)) continue;
@@ -61,8 +57,14 @@ bool FaultSignal::poll(const Readings& data, uint32_t now) {
   return changed;
 }
 
+bool FaultSignal::requestTest() {
+  if (!Config::faultEnabled || activeFlags || pendingFlags || latchedFlags || testRequested) return false;
+  testRequested = true;
+  return true;
+}
+
 bool FaultSignal::clear() {
-  if (activeFlags || pendingFlags) return false;
+  if (activeFlags || pendingFlags || testRequested) return false;
   latchedFlags = 0;
   pinMode(Config::faultPin, OUTPUT_OPEN_DRAIN);
   digitalWrite(Config::faultPin, LOW);

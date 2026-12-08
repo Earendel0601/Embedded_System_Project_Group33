@@ -6,7 +6,7 @@
 namespace Power {
 void begin(Preferences& config);
 void poll(Readings& data);
+void sampleReport(Readings& report);
 bool startZero();
-bool calibrateVoltage(float referenceV, const Readings& data);
 float zeroOffsetMv();
 }

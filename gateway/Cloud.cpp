@@ -1,13 +1,17 @@
 #include "Gateway.h"
 #include "GatewayConfig.h"
+#include "BatteryConfig.h"
+#include "RiskMonitor.h"
 #include <ArduinoJson.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <MQTT.h>
+#include <esp_random.h>
 #include <time.h>
 
 namespace {
 constexpr uint32_t publishIntervalMs = 5000;
+constexpr uint32_t publishRetryIntervalMs = 1000;
 constexpr uint32_t reconnectIntervalMs = 10000;
 WiFiClientSecure tls;
 MQTTClient mqtt(2048);
@@ -29,17 +33,40 @@ void putReading(JsonObject data, const char* key, float value) {
   else data[key] = nullptr;
 }
 
-void publishDashboard(const Report& report) {
+bool publishDashboard(const Report& report, uint32_t bootId) {
   JsonDocument doc;
   auto data = doc["data"].to<JsonObject>();
   data["cooling_mode"] = coolingModeName(report.command);
-  putReading(data, "temp_in", report.local.temp);
+  data["ai_status"] = report.command.critical ? "critical_simulated" : aiStatusName(report.aiStatus);
+  char eventId[18];
+  if (report.criticalEventSequence) {
+    // Keep the latest alert in the shadow payload even if Critical clears while offline.
+    snprintf(eventId, sizeof(eventId), "%08lx-%08lx",
+             static_cast<unsigned long>(bootId),
+             static_cast<unsigned long>(report.criticalEventSequence));
+    data["critical_event_id"] = eventId;
+  }
+  putReading(data, "internal_temp", report.internalTemp);
+  putReading(data, "external_temp", report.local.externalTemp);
+  putReading(data, "hum_in", report.local.humidity);
   putReading(data, "heart_bpm", report.local.bpm);
   putReading(data, "cooling_temp_c", report.coolingTemp);
+  putReading(data, "heatsink_temp_c", report.heatsinkTemp);
   putReading(data, "hours_left", report.hoursLeft);
+  putReading(data, "battery_pct", report.batteryPercent);
+  char runtime[48] = "Unavailable";
+  if (isfinite(report.hoursLeft)) {
+    if (report.runtimeUsesReference) {
+      snprintf(runtime, sizeof(runtime), "%.2f h at %.2g A ref.",
+               report.hoursLeft, BatteryConfig::runtimeReferenceCurrentA);
+    } else {
+      snprintf(runtime, sizeof(runtime), "%.2f h", report.hoursLeft);
+    }
+  }
+  data["battery_runtime_display"] = runtime;
   String payload;
   serializeJson(doc, payload);
-  mqtt.publish("@shadow/data/update", payload, false, 1);
+  return mqtt.publish("@shadow/data/update", payload, false, 1);
 }
 }
 
@@ -58,6 +85,11 @@ void cloudTask(void*) {
   bool wifiAnnounced = false;
   uint32_t attempted = millis() - reconnectIntervalMs;
   uint32_t sent = millis() - publishIntervalMs;
+  uint32_t lastPublishAttempt = millis() - publishRetryIntervalMs;
+  const uint32_t bootId = esp_random();
+  AiStatus publishedAiStatus = AiStatus::Inactive;
+  bool publishedSimulation = false;
+  uint32_t publishedEventSequence = 0;
   for (;;) {
     const uint32_t now = millis();
     const bool wifiConnected = WiFi.status() == WL_CONNECTED;
@@ -73,9 +105,18 @@ void cloudTask(void*) {
       if (mqtt.connected()) {
         mqtt.loop();
         Report report{};
-        if (now - sent >= publishIntervalMs && xQueuePeek(reportQueue, &report, 0)) {
-          publishDashboard(report);
-          sent = now;
+        if (now - lastPublishAttempt >= publishRetryIntervalMs &&
+            xQueuePeek(reportQueue, &report, 0) &&
+            (now - sent >= publishIntervalMs || report.aiStatus != publishedAiStatus ||
+             report.command.critical != publishedSimulation ||
+             report.criticalEventSequence != publishedEventSequence)) {
+          lastPublishAttempt = now;
+          if (publishDashboard(report, bootId)) {
+            sent = now;
+            publishedAiStatus = report.aiStatus;
+            publishedSimulation = report.command.critical;
+            publishedEventSequence = report.criticalEventSequence;
+          }
         }
       }
     }

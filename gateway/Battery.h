@@ -18,6 +18,7 @@ struct Status {
   float percent;
   float restVoltagePercent;
   float hoursLeft;
+  bool runtimeUsesReference;
   bool stale;
   bool gap;
 };

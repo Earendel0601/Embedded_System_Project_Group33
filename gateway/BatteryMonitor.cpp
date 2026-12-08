@@ -2,15 +2,26 @@
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <ctype.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "Battery.h"
 #include "Gateway.h"
+#include "RiskMonitor.h"
 #include "GatewayConfig.h"
 #include "BatteryConfig.h"
 #include "BatteryMonitor.h"
 
 namespace {
+constexpr uint32_t statusIntervalMs = 2000;
+constexpr uint32_t temperatureTestIntervalMs = 2000;
+
+struct TemperatureTest {
+  bool active = false;
+  uint32_t startedAt = 0;
+  uint32_t lastSampleAt = 0;
+};
+
 struct LineBuffer {
   char text[768];
   size_t length = 0;
@@ -29,18 +40,117 @@ Preferences storage;
 bool storageReady = false;
 float savedAh = NAN;
 uint32_t lastSaveAt = 0;
-bool wasStale = true;
-bool wasBoard1Fresh = false;
+uint32_t lastStatusAt = 0;
 int8_t board1ProbeCount = -1;
 LineBuffer sensorLines{};
 LineBuffer usbLines{};
+TemperatureTest temperatureTest;
+float lastValidInternalTemp = NAN;
+
+void logTemperatureTest(uint32_t now) {
+  Report gateway{};
+  float ambientTemp = NAN;
+  if (reportQueue && xQueuePeek(reportQueue, &gateway, 0)) {
+    ambientTemp = gateway.local.lastValidExternalTemp;
+  }
+  char internal[24] = "null";
+  char ambient[24] = "null";
+  if (isfinite(lastValidInternalTemp)) snprintf(internal, sizeof(internal), "%.2f", lastValidInternalTemp);
+  if (isfinite(ambientTemp)) snprintf(ambient, sizeof(ambient), "%.2f", ambientTemp);
+  Serial.printf("%lu,%s,%s\n", static_cast<unsigned long>(now - temperatureTest.startedAt),
+                internal, ambient);
+  temperatureTest.lastSampleAt = now;
+}
+
+void finishTemperatureTest(uint32_t now) {
+  if (!temperatureTest.active) return;
+  if (now != temperatureTest.lastSampleAt) logTemperatureTest(now);
+  temperatureTest.active = false;
+  lastStatusAt = now;
+  Serial.println("# TEST STOP");
+}
 
 void writeNumber(JsonDocument& doc, const char* key, float value) {
   if (isfinite(value)) doc[key] = value;
   else doc[key] = nullptr;
 }
 
+void writePowerFrame(JsonDocument& report, const Remote& remote, bool fresh) {
+  if (fresh) report["board1_seq"] = remote.powerFrame.sequence;
+  else report["board1_seq"] = nullptr;
+  writeNumber(report, "battery_v", fresh ? remote.powerFrame.voltageV : NAN);
+  writeNumber(report, "current_a", fresh ? remote.powerFrame.currentA : NAN);
+}
+
+void writePeltierStatus(JsonDocument& report, const Command& requested, const Report* gateway) {
+  if (!gateway) {
+    report["peltier_state"] = "pending";
+    report["peltier_reason"] = "waiting_for_control";
+    report["peltier_pwm"] = nullptr;
+    return;
+  }
+
+  const char* activeMode = coolingModeName(gateway->command);
+  report["active_mode"] = activeMode;
+  report["peltier_pwm"] = gateway->tec;
+  report["peltier_target_pwm"] = gateway->tecTarget;
+  report["peltier_blocked"] = gateway->inhibit != 0;
+  const char* firstInhibit = nullptr;
+  auto reasons = report["peltier_inhibit_reasons"].to<JsonArray>();
+  for (const auto& reason : peltierInhibitReasons) {
+    if (!(gateway->inhibit & reason.bit)) continue;
+    if (!firstInhibit) firstInhibit = reason.name;
+    reasons.add(reason.name);
+  }
+
+  if (strcmp(coolingModeName(requested), activeMode) != 0) {
+    report["peltier_state"] = "pending";
+    report["peltier_reason"] = "waiting_for_control";
+  } else if (gateway->inhibit != 0) {
+    report["peltier_state"] = "blocked";
+    report["peltier_reason"] = firstInhibit;
+  } else if (gateway->tecTarget == 0) {
+    report["peltier_state"] = "off";
+    if (!gateway->command.on) report["peltier_reason"] = "mode_off";
+    else if (gateway->command.mode == FanOnly) report["peltier_reason"] = "fan_only";
+    else report["peltier_reason"] = "cold_side_below_threshold";
+  } else if (gateway->tec < gateway->tecTarget) {
+    report["peltier_state"] = "ramping";
+    report["peltier_reason"] = "pwm_ramping";
+  } else {
+    report["peltier_state"] = "running";
+    report["peltier_reason"] = nullptr;
+  }
+}
+
 void printStatus(uint32_t now) {
+  JsonDocument report;
+  Remote remote{};
+  const bool hasRemote = remoteQueue && xQueuePeek(remoteQueue, &remote, 0) &&
+      now - remote.at < BatteryConfig::board1TimeoutMs;
+  Report gateway{};
+  const bool hasReport = reportQueue && xQueuePeek(reportQueue, &gateway, 0);
+  const bool hasLocal = hasReport && millis() - gateway.local.at < 6000;
+  const Command command = coolingCommand();
+  writeNumber(report, "internal_temp", hasRemote ? remote.internalTemp : NAN);
+  writeNumber(report, "external_temp", hasLocal ? gateway.local.externalTemp : NAN);
+  writeNumber(report, "peltier1_c", hasRemote ? remote.hot : NAN);
+  writeNumber(report, "peltier2_c", hasRemote ? remote.cold : NAN);
+  writePowerFrame(report, remote, hasRemote);
+  report["mode"] = coolingModeName(command);
+  writePeltierStatus(report, command, hasReport ? &gateway : nullptr);
+  writeNumber(report, "heart_bpm", hasLocal ? gateway.local.bpm : NAN);
+  writeNumber(report, "hum_in", hasLocal ? gateway.local.humidity : NAN);
+  report["ai_status"] = command.critical ? "critical_simulated" :
+      aiStatusName(hasReport ? gateway.aiStatus : AiStatus::Inactive);
+  String line;
+  serializeJson(report, line);
+  line += '\n';
+  Serial.print(line);
+  lastStatusAt = now;
+}
+
+void printDiagnostics(uint32_t now) {
   const Battery::Status result = Battery::status(now);
   JsonDocument report;
   Remote remote{};
@@ -49,7 +159,6 @@ void printStatus(uint32_t now) {
   report["board1_link_stale"] = !hasRemote;
   writeNumber(report, "peltier1_c", hasRemote ? remote.hot : NAN);
   writeNumber(report, "peltier2_c", hasRemote ? remote.cold : NAN);
-  writeNumber(report, "battery_temp_c", hasRemote ? remote.batteryTemp : NAN);
   if (hasRemote) {
     if (board1ProbeCount >= 0) report["ds_count"] = board1ProbeCount;
     report["fault_flags"] = remote.flags;
@@ -60,6 +169,10 @@ void printStatus(uint32_t now) {
   const bool hasLocal = hasReport && millis() - gateway.local.at < 6000;
   const Command requested = coolingCommand();
   report["mode"] = coolingModeName(requested);
+  report["ai_status"] = requested.critical ? "critical_simulated" :
+      aiStatusName(hasReport ? gateway.aiStatus : AiStatus::Inactive);
+  report["ignore_board1_fault"] = requested.ignoreBoard1Fault;
+  if (hasReport) report["board1_fault_line_high"] = gateway.board1FaultLineHigh;
   if (requested.critical) {
     report["ai_critical_simulated"] = true;
     report["requested_fan_level"] = 4;
@@ -69,30 +182,24 @@ void printStatus(uint32_t now) {
   if (!requested.critical && requested.on && requested.mode != FanOnly) {
     report["target_c"] = requested.mode == UserSelect ? requested.target : Config::autoTarget;
   }
+  writePeltierStatus(report, requested, hasReport ? &gateway : nullptr);
   if (hasReport) {
-    report["active_mode"] = coolingModeName(gateway.command);
     report["fan_level"] = gateway.level;
     report["heatsink_fan_on"] = gateway.hotFan > 0;
-    report["peltier_blocked"] = gateway.inhibit != 0;
-    report["peltier_pwm"] = gateway.tec;
     report["inhibit"] = gateway.inhibit;
-    auto reasons = report["peltier_inhibit_reasons"].to<JsonArray>();
-    if (gateway.inhibit & PowerStageNotReady) reasons.add("power_stage_not_ready");
-    if (gateway.inhibit & Board1Stale) reasons.add("board1_stale");
-    if (gateway.inhibit & CutoffReadingUnavailable) reasons.add("cutoff_reading_unavailable");
-    if (gateway.inhibit & Peltier2OverTemp) reasons.add("peltier2_over_temp");
-    if (gateway.inhibit & CurrentLimit) reasons.add("over_current");
-    if (gateway.inhibit & BatteryLimit) reasons.add("low_voltage");
   }
-  writeNumber(report, "temp_in", hasLocal ? gateway.local.temp : NAN);
+  writeNumber(report, "internal_temp", hasRemote ? remote.internalTemp : NAN);
+  writeNumber(report, "external_temp", hasLocal ? gateway.local.externalTemp : NAN);
   writeNumber(report, "hum_in", hasLocal ? gateway.local.humidity : NAN);
   writeNumber(report, "heart_bpm", hasLocal ? gateway.local.bpm : NAN);
-  writeNumber(report, "battery_v", result.voltageV);
-  writeNumber(report, "current_a", result.currentA);
+  writePowerFrame(report, remote, hasRemote);
   writeNumber(report, "battery_pct", result.percent);
   writeNumber(report, "battery_remaining_ah", result.remainingAh);
   writeNumber(report, "battery_rest_pct", result.restVoltagePercent);
   writeNumber(report, "hours_left", result.hoursLeft);
+  if (isfinite(result.hoursLeft)) {
+    report["battery_runtime_basis"] = result.runtimeUsesReference ? "reference_load" : "measured_load";
+  }
   report["battery_capacity_ah"] = BatteryConfig::usableCapacityAh;
   report["battery_data_stale"] = result.stale;
   report["battery_has_gap"] = result.gap;
@@ -100,8 +207,6 @@ void printStatus(uint32_t now) {
   serializeJson(report, line);
   line += '\n';
   Serial.print(line);
-  wasStale = result.stale;
-  wasBoard1Fresh = hasRemote;
 }
 
 void saveBattery(uint32_t now, bool force) {
@@ -147,6 +252,8 @@ void updateBatteryReadings(Remote& remote, uint32_t now) {
   remote.volts = battery.voltageV;
   remote.amps = battery.currentA;
   remote.hours = battery.hoursLeft;
+  remote.batteryPercent = battery.percent;
+  remote.runtimeUsesReference = battery.runtimeUsesReference;
 }
 
 void receiveFrame(const char* line, uint32_t now) {
@@ -165,9 +272,14 @@ void receiveFrame(const char* line, uint32_t now) {
   if (Battery::update(sample, now)) {
     Remote r{};
     r.at = now;
-    r.hot = readNumber(doc["peltier1_c"]);
-    r.cold = readNumber(doc["peltier2_c"]);
-    r.batteryTemp = readNumber(doc["battery_temp_c"]);
+    r.powerFrame = sample;
+    const JsonVariantConst hot = doc["peltierhot_c"];
+    const JsonVariantConst cold = doc["peltiercold_c"];
+    r.hot = hot.isNull() ? readNumber(doc["peltier1_c"]) : readNumber(hot);
+    r.cold = cold.isNull() ? readNumber(doc["peltier2_c"]) : readNumber(cold);
+    const JsonVariantConst internalTemp = doc["internal_temp"];
+    r.internalTemp = internalTemp.isUnbound() ? readNumber(doc["internal_c"]) : readNumber(internalTemp);
+    if (isfinite(r.internalTemp)) lastValidInternalTemp = r.internalTemp;
     updateBatteryReadings(r, now);
     r.flags = flags.as<uint16_t>();
     r.latched = latched.as<uint16_t>();
@@ -183,6 +295,21 @@ void handleCommand(char* line, uint32_t now) {
   for (char* ch = line; *ch; ++ch) *ch = static_cast<char>(toupper(static_cast<unsigned char>(*ch)));
   if (strcmp(line, "STATUS") == 0 || strcmp(line, "MODE") == 0) {
     printStatus(now);
+    return;
+  }
+  if (strcmp(line, "DIAG") == 0) {
+    printDiagnostics(now);
+    return;
+  }
+  const bool faultIgnoreOn = strcmp(line, "FAULT IGNORE ON") == 0;
+  const bool faultIgnoreOff = strcmp(line, "FAULT IGNORE OFF") == 0;
+  if (faultIgnoreOn || faultIgnoreOff || strcmp(line, "FAULT IGNORE") == 0) {
+    if (faultIgnoreOn || faultIgnoreOff) {
+      CommandUpdate update;
+      update.ignoreBoard1Fault = faultIgnoreOn;
+      updateCoolingCommand(update);
+    }
+    Serial.printf("Board 1 FAULT ignore: %s\n", coolingCommand().ignoreBoard1Fault ? "ON" : "OFF");
     return;
   }
   const bool full = strcmp(line, "FULL") == 0;
@@ -203,7 +330,19 @@ void handleCommand(char* line, uint32_t now) {
     return;
   }
   CommandUpdate update;
-  if (strcmp(line, "OFF") == 0) {
+  const bool stopTest = strcmp(line, "STOP TEST") == 0;
+  if (stopTest && !temperatureTest.active) {
+    Serial.println("No temperature test is running.");
+    return;
+  }
+  const bool startTest = !stopTest && length > 5 && strcmp(line + length - 4, "TEST") == 0 &&
+      (line[length - 5] == ' ' || line[length - 5] == '\t');
+  if (startTest) {
+    length -= 4;
+    while (length && (line[length - 1] == ' ' || line[length - 1] == '\t')) --length;
+    line[length] = '\0';
+  }
+  if (stopTest || strcmp(line, "OFF") == 0) {
     update.on = 0;
   } else if (strcmp(line, "AUTO") == 0) {
     update.on = 1;
@@ -234,11 +373,27 @@ void handleCommand(char* line, uint32_t now) {
       return;
     }
   } else {
-    Serial.println("Commands: FAN <1-4> | AUTO | USER <16-35 C> | SPEED <1-4> | OFF | AI CRITICAL | AI CLEAR | MODE | STATUS | FULL | REST SYNC");
+    Serial.println("Commands: FAN <1-4> | AUTO | USER <16-35 C> | SPEED <1-4> | OFF | AI CRITICAL | AI CLEAR | MODE | STATUS | DIAG | FULL | REST SYNC | FAULT IGNORE [ON|OFF]");
+    Serial.println("Temperature test: FAN 2 TEST | AUTO TEST | USER 25 TEST | STOP TEST");
+    return;
+  }
+  if (startTest && update.mode == -1) {
+    Serial.println("Use TEST with FAN, AUTO or USER.");
     return;
   }
   updateCoolingCommand(update);
-  printStatus(millis());
+  const uint32_t appliedAt = millis();
+  if (startTest) {
+    finishTemperatureTest(appliedAt);
+    temperatureTest = {true, appliedAt, appliedAt};
+    Serial.printf("# TEST %s\n", line);
+    Serial.println("elapsed_ms,internal_temp_c,ambient_temp_c");
+    logTemperatureTest(appliedAt);
+  } else if (temperatureTest.active && update.on == 0) {
+    finishTemperatureTest(appliedAt);
+  } else if (!temperatureTest.active) {
+    printStatus(appliedAt);
+  }
 }
 
 void pollPort(Stream& port, LineBuffer& buffer, bool usb) {
@@ -281,9 +436,10 @@ void BatteryMonitor::poll() {
   if (!BatteryConfig::usbReplay) pollPort(Serial2, sensorLines, false);
   pollPort(Serial, usbLines, true);
   const uint32_t now = millis();
-  Remote remote{};
-  const bool board1Fresh = xQueuePeek(remoteQueue, &remote, 0) &&
-      now - remote.at < BatteryConfig::board1TimeoutMs;
-  if (board1Fresh != wasBoard1Fresh || Battery::status(now).stale != wasStale) printStatus(now);
+  if (temperatureTest.active) {
+    if (now - temperatureTest.lastSampleAt >= temperatureTestIntervalMs) logTemperatureTest(now);
+  } else if (now - lastStatusAt >= statusIntervalMs) {
+    printStatus(now);
+  }
   saveBattery(now, false);
 }

@@ -88,8 +88,11 @@ bool Battery::update(Sample sample, uint32_t receivedAtMs) {
   const bool continuous = sequenceDelta == 1 && elapsed <= maxSampleGapMs &&
       freshSample(receivedAtMs, maxSampleGapMs);
   const bool goodCurrent = isfinite(last.currentA) && isfinite(sample.currentA);
-  if (!goodCurrent || !continuous) averageCurrent = sample.currentA;
-  else averageCurrent += elapsed / (runtimeAverageMs + elapsed) * (sample.currentA - averageCurrent);
+  if (!goodCurrent || !continuous || last.currentA <= runtimeMinCurrentA) {
+    averageCurrent = sample.currentA;
+  } else {
+    averageCurrent += elapsed / (runtimeAverageMs + elapsed) * (sample.currentA - averageCurrent);
+  }
   if (haveSample && isfinite(remaining)) {
     if (!continuous || !goodCurrent) {
       gap = true;
@@ -116,14 +119,19 @@ bool Battery::update(Sample sample, uint32_t receivedAtMs) {
 
 Battery::Status Battery::status(uint32_t nowMs) {
   const bool stale = !freshSample(nowMs, staleAfterMs);
+  const bool measuredLoad = last.currentA > runtimeMinCurrentA &&
+      averageCurrent > runtimeMinCurrentA;
+  const bool estimateAvailable = !stale && isfinite(remaining) &&
+      (measuredLoad || isfinite(last.voltageV));
+  const float loadA = measuredLoad ? averageCurrent : runtimeReferenceCurrentA;
   return {
       stale ? NAN : last.voltageV,
       stale ? NAN : last.currentA,
       remaining,
       100.0f * remaining / usableCapacityAh,
       freshSample(nowMs, maxSampleGapMs) ? restEstimate() : NAN,
-      !stale && averageCurrent > runtimeMinCurrentA && last.currentA > runtimeMinCurrentA
-          ? remaining / averageCurrent : NAN,
+      estimateAvailable ? remaining / loadA : NAN,
+      estimateAvailable && !measuredLoad,
       stale,
       gap || (isfinite(remaining) && !freshSample(nowMs, maxSampleGapMs)),
   };

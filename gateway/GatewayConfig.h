@@ -1,19 +1,21 @@
 #pragma once
 #include <Arduino.h>
 namespace Config {
-constexpr int dhtPin=14, sdaPin=32, sclPin=33;
+constexpr int dhtPin=13, sdaPin=32, sclPin=33;
 constexpr uint8_t pulseLedAmplitude=60;
 constexpr uint32_t fingerMinIr=50000;
 // Fill from the wiring diagram. Available actuator pins: 25,26,27,33,32.
 constexpr int peltier=25, userFan=26, heatsinkFan=27;
+constexpr int faultInputPin = 35;
 constexpr int fanDuty[]={0,80,140,200,255};
 constexpr int pwmHz = 1000;
 constexpr int maxTecDuty = 64;  // Initial PWM ceiling, in 8-bit counts.
 constexpr float currentLimit = 10.0f;
 constexpr float lowVoltage = 10.0f;
-constexpr float peltier2LimitC = 65.0f;
+constexpr float coldSideStopC = 22.0f;
+constexpr float heatsinkCutoffC = 65.0f;
 constexpr float autoTarget=28;
-constexpr float heatsinkStartC = 40.0f;
+constexpr float heatsinkStartC = 45.0f;
 constexpr uint32_t criticalDurationMs = 30000;
 constexpr char ssid[]="Net", wifiPass[]="147253618", device[]="97c06249-6a7e-42d9-92c3-db42cf7a6e6d", token[]="kkHFJ8qYdAUpQTVzG93Jdr4wEf4HKK9D", secret[]="Bb5Q42BdghGixH6w3RNsSXEuuf8Wczt9", rootCA[] = R"PEM(
 -----BEGIN CERTIFICATE-----
